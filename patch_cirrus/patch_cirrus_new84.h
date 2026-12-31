@@ -1173,6 +1173,53 @@ static int cs_8409_boot_setup(struct hda_codec *codec)
 	return err;
 }
 
+static void cs_8409_restore_hw(struct hda_codec *codec)
+{
+	struct cs8409_apple_spec *spec = codec->spec;
+	int err;
+
+	if (spec->subcodec_suspended <= 0)
+		return;
+	spec->subcodec_suspended = 0;
+
+	// same starting state as probe: the jack may have changed while asleep
+	spec->jack_present = 0;
+	spec->have_mike = 0;
+	spec->have_buttons = 0;
+	spec->headset_type = 0;
+	spec->playing = 0;
+	spec->capturing = 0;
+	spec->headset_play_format_setup_needed = 1;
+	spec->headset_capture_format_setup_needed = 1;
+	spec->headset_presetup_done = 0;
+	spec->headset_phase = 0;
+
+	err = cs_8409_boot_setup(codec);
+
+	spec->headset_phase = 2;
+	// a stream kept open across the sleep is prepared again without an open
+	spec->play_init_count = 0;
+	spec->capture_init_count = 0;
+
+	// boot setup resets the codec, so put the mixer settings back
+	regcache_mark_dirty(codec->core.regmap);
+	snd_hda_regmap_sync(codec);
+
+	codec_info(codec, "hardware state restored after sleep: %d\n", err);
+}
+
+static void cs_8409_restore_hw_worker(struct work_struct *work)
+{
+	struct cs8409_apple_spec *spec = container_of(work, struct cs8409_apple_spec, i2c_clk_work.work);
+	struct hda_codec *codec = spec->codec;
+
+	snd_hda_power_up(codec);
+	mutex_lock(&spec->i2ccodeblock_lock);
+	cs_8409_restore_hw(codec);
+	mutex_unlock(&spec->i2ccodeblock_lock);
+	snd_hda_power_down(codec);
+}
+
 void cs_8409_play_setup(struct hda_codec *codec)
 {
         struct cs8409_apple_spec *spec = codec->spec;

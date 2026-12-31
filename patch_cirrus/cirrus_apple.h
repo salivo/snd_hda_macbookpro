@@ -786,6 +786,9 @@ static void cs_8409_pcm_playback_pre_prepare_hook(struct hda_pcm_stream *hinfo, 
 // but what is passed to cs_8409_playback_pcm_prepare is the format in HDA style
 // not yet figured how to convert from kernel format style to HDA style
 
+// must be called with i2ccodeblock_lock held
+static void cs_8409_restore_hw(struct hda_codec *codec);
+
 static int cs_8409_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
                                 struct hda_codec *codec,
                                 unsigned int stream_tag,
@@ -800,6 +803,8 @@ static int cs_8409_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
 
         // try full outer function lock for the moment
         mutex_lock(&spec->i2ccodeblock_lock);
+
+        cs_8409_restore_hw(codec);
 
         mycodec_info(codec, "cs_8409_playback_pcm_prepare: NID=0x%x, stream=0x%x, format=0x%x\n",
                   hinfo->nid, stream_tag, format);
@@ -854,6 +859,10 @@ static int cs_8409_capture_pcm_prepare(struct hda_pcm_stream *hinfo,
         mycodec_info(codec, "cs_8409_capture_pcm_prepare: NID=0x%x, stream=0x%x, format=0x%x\n",
                   hinfo->nid, stream_tag, format);
 
+
+        mutex_lock(&spec->i2ccodeblock_lock);
+        cs_8409_restore_hw(codec);
+        mutex_unlock(&spec->i2ccodeblock_lock);
 
         cs_8409_pcm_capture_pre_prepare_hook(hinfo, codec, stream_tag, format, substream,
                               HDA_GEN_PCM_ACT_PREPARE);
@@ -1690,6 +1699,14 @@ static int cs_8409_apple_resume(struct hda_codec *codec)
         // code copied from default resume ops
         snd_hda_codec_init(codec);       
 	snd_hda_regmap_sync(codec);
+        // boot setup always leaves GPIOs enabled, so an empty mask means S3 cut the power and the
+        // CS8409, CS42L83 and amps are back at reset values.  Runtime suspend keeps the state.
+        // Only flag it here: the setup uses I2C and this callback must not take i2ccodeblock_lock.
+        if (spec->headset_phase >= 2 &&
+            snd_hda_codec_read(codec, codec->core.afg, 0, AC_VERB_GET_GPIO_MASK, 0) == 0) {
+                spec->subcodec_suspended = 1;
+                queue_delayed_work(system_freezable_wq, &spec->i2c_clk_work, 0);
+        }
         spec->codec_suspended = 0;
         //spec->subcodec_suspended = 0;
         myprintk("snd_hda_intel: end cs_8409_apple_resume\n");
@@ -2082,6 +2099,10 @@ void cs_8409_cs42l83_jack_unsol_event_nouse(struct hda_codec *codec, unsigned in
 
 void cs_8409_apple_remove(struct hda_codec *codec)
 {
+	struct cs8409_apple_spec *apple_spec = codec->spec;
+
+	cancel_delayed_work_sync(&apple_spec->i2c_clk_work);
+
 #if 0
         struct cs8409_spec *spec = codec->spec;
 
@@ -3157,6 +3178,8 @@ static int cs8409_cs42l83_exec_verb(struct hdac_device *dev, unsigned int cmd, u
         return spec->exec_verb(dev, cmd, flags, res);
 }
 
+static void cs_8409_restore_hw_worker(struct work_struct *work);
+
 static struct cs8409_apple_spec *cs8409_apple_alloc_spec(struct hda_codec *codec)
 {
 	struct cs8409_apple_spec *spec;
@@ -3179,6 +3202,10 @@ static struct cs8409_apple_spec *cs8409_apple_alloc_spec(struct hda_codec *codec
         mutex_init(&spec->i2c_mux);
         INIT_DELAYED_WORK(&spec->i2c_clk_work, cs8409_disable_i2c_clock_worker);
 #endif
+	// the I2C clock worker is only used on Dell machines, so its work item is free here
+	INIT_DELAYED_WORK(&spec->i2c_clk_work, cs_8409_restore_hw_worker);
+	// resume after system sleep even if idle, else jack detection stays dead until first use
+	codec->forced_resume = 1;
 	snd_hda_gen_spec_init(&spec->gen);
 
 	return spec;
